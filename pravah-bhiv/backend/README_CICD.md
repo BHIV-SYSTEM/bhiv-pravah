@@ -2,7 +2,8 @@
 
 > **Current workflow behavior:** `.github/workflows/cicd.yml` runs validation on
 > every branch push and pull request. Building/publishing production images and
-> deploying to the VM happen only after a manual `workflow_dispatch`; the deploy
+> deploying to the VM happen only after a manual `workflow_dispatch` from
+> `main`; the deploy
 > job uses the GitHub `production` environment, which must have required
 > reviewers configured. The older examples below describe a previous pipeline
 > and are not current deployment instructions. Do not dispatch a production
