@@ -75,15 +75,6 @@
 
 ## Deployment Procedure
 
-### GitHub Actions promotion gate
-
-The GitHub Actions workflow validates every branch push and pull request. Image
-publishing and VM deployment run only when an operator manually dispatches the
-workflow; the deployment job uses the GitHub `production` environment. Configure
-that environment with required reviewers before enabling production promotion.
-Do not dispatch it for this monitoring MVP until the application owners and VM
-owner have approved the registry, data sources, and change plan.
-
 ### Step 1 — Clone & Configure
 
 ```bash
