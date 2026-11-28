@@ -56,8 +56,6 @@ export interface MonitoredApplication {
 export interface ApplicationLog {
   timestamp: string;
   line: string;
-  stream?: string;
-  container?: string;
 }
 
 // API Functions
@@ -256,20 +254,6 @@ export const api = {
       headers: { Authorization: `Bearer ${token}` },
     });
     return res.data;
-  },
-
-  openApplicationLogStream: async (
-    applicationId: string,
-    token: string,
-    signal: AbortSignal,
-    lastEventId?: string,
-  ): Promise<Response> => {
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
-    if (lastEventId) headers['Last-Event-ID'] = lastEventId;
-    return fetch(
-      `${OBSERVER_URL.replace(/\/$/, '')}/api/monitoring/applications/${encodeURIComponent(applicationId)}/logs/live`,
-      { headers, signal },
-    );
   },
 };
 

@@ -1,6 +1,5 @@
 import json
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -138,7 +137,6 @@ def test_logs_are_scoped_to_authorized_apps_and_bounded(
                 "status": "success",
                 "data": {
                     "result": [{
-                        "stream": {"stream": "stdout", "container_name": "web-1"},
                         "values": [
                             ["2", "latest password=secret Bearer example.jwt.value"],
                             ["1", "earlier"],
@@ -170,57 +168,7 @@ def test_logs_are_scoped_to_authorized_apps_and_bounded(
     assert response.json()["logs"] == [{
         "timestamp": "2",
         "line": "latest password=[REDACTED] Bearer [REDACTED]",
-        "stream": "stdout",
-        "container": "web-1",
     }]
     assert captured["query"] == '{pravah_application="pilot-app"}'
     assert captured["limit"] == 1
     assert captured["direction"] == "backward"
-
-
-def test_live_log_sse_is_authenticated_bounded_and_resumable(
-    monitoring_client, monkeypatch
-):
-    client, auth, registry_path = monitoring_client
-    register_application(registry_path)
-    monkeypatch.setenv("PRAVAH_LOKI_URL", "http://loki.test")
-    timestamp = str(time.time_ns() - 1_000_000)
-    captured = {}
-
-    def fake_get(url, params, timeout):
-        captured.update(params)
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {
-                "status": "success",
-                "data": {
-                    "result": [{
-                        "stream": {"stream": "stderr"},
-                        "values": [[timestamp, "password=secret live event"]],
-                    }]
-                },
-            },
-        )
-
-    monkeypatch.setattr(monitoring.requests, "get", fake_get)
-
-    invalid_cursor = client.get(
-        "/api/monitoring/applications/pilot-app/logs/live?duration_seconds=1",
-        headers={**bearer(auth), "Last-Event-ID": "not-a-cursor"},
-    )
-    assert invalid_cursor.status_code == 400
-
-    with client.stream(
-        "GET",
-        "/api/monitoring/applications/pilot-app/logs/live?duration_seconds=1",
-        headers={**bearer(auth), "Last-Event-ID": f"{timestamp}:0123456789ab"},
-    ) as response:
-        body = "".join(response.iter_text())
-
-    assert response.status_code == 200
-    assert "event: log" in body
-    assert "password=[REDACTED] live event" in body
-    assert "stderr" in body
-    assert captured["direction"] == "forward"
-    assert captured["limit"] == 100
-    assert captured["start"] == timestamp
