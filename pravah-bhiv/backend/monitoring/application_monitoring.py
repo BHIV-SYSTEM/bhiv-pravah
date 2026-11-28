@@ -6,12 +6,15 @@ import logging
 import math
 import os
 import re
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 import requests
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
 
 from security.auth import get_auth
 
@@ -21,9 +24,12 @@ logger = logging.getLogger("pravah.application_monitoring")
 _APP_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _DEFAULT_REGISTRY = Path(__file__).with_name("applications.json")
 _BEARER_SECRET = re.compile(r"(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s+)[A-Za-z0-9._~+/-]+=*")
+_EVENT_ID = re.compile(r"^(\d{1,20})(?::[a-f0-9]{12})?$")
+_MAX_LIVE_LOG_EVENTS = 1000
 _SECRET_ASSIGNMENT = re.compile(
     r"""(?i)\b(password|passwd|secret|client[_-]?secret|credential|token|api[_-]?key)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
 )
+_LIVE_LOG_STREAMS = threading.BoundedSemaphore(5)
 
 
 def _redact_log_line(value: Any) -> str:
@@ -137,6 +143,66 @@ def _metric_value(series: dict[str, Any]) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _query_loki(
+    query: str,
+    start_ns: int,
+    end_ns: int,
+    limit: int,
+    direction: str,
+) -> list[dict[str, str]]:
+    loki_url = os.getenv("PRAVAH_LOKI_URL", "").strip().rstrip("/")
+    if not loki_url:
+        raise HTTPException(status_code=503, detail="Application log source is not configured")
+    try:
+        response = requests.get(
+            f"{loki_url}/loki/api/v1/query_range",
+            params={
+                "query": query,
+                "start": str(start_ns),
+                "end": str(end_ns),
+                "limit": limit,
+                "direction": direction,
+            },
+            timeout=(2, 5),
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("Loki log query failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Application logs are unavailable") from exc
+
+    if (
+        not isinstance(payload, dict)
+        or payload.get("status") != "success"
+        or not isinstance(payload.get("data"), dict)
+        or not isinstance(payload["data"].get("result"), list)
+    ):
+        raise HTTPException(status_code=502, detail="Loki returned an invalid log response")
+
+    streams = payload["data"]["result"]
+    if any(not isinstance(stream, dict) or not isinstance(stream.get("values"), list) for stream in streams):
+        raise HTTPException(status_code=502, detail="Loki returned an invalid log stream")
+
+    logs = []
+    for stream in streams:
+        labels = stream.get("stream")
+        stream_name = labels.get("stream") if isinstance(labels, dict) else None
+        container_name = None
+        if isinstance(labels, dict):
+            container_name = labels.get("container_name") or labels.get("container") or labels.get("name")
+        for entry in stream["values"]:
+            if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str):
+                log = {
+                    "timestamp": entry[0],
+                    "line": _redact_log_line(entry[1]),
+                    "stream": str(stream_name)[:64] if stream_name else "unknown",
+                }
+                if container_name:
+                    log["container"] = str(container_name)[:128]
+                logs.append(log)
+    return logs
+
+
 @router.get("/applications")
 def list_applications(actor: str = Depends(_actor_id)):
     applications = _authorized_applications(actor)
@@ -233,52 +299,10 @@ def get_application_logs(
     if application is None:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    loki_url = os.getenv("PRAVAH_LOKI_URL", "").strip().rstrip("/")
-    if not loki_url:
-        raise HTTPException(status_code=503, detail="Application log source is not configured")
-
     end_ns = time.time_ns()
     start_ns = end_ns - lookback_minutes * 60 * 1_000_000_000
     query = '{pravah_application="' + application["id"] + '"}'
-    try:
-        response = requests.get(
-            f"{loki_url}/loki/api/v1/query_range",
-            params={
-                "query": query,
-                "start": str(start_ns),
-                "end": str(end_ns),
-                "limit": limit,
-                "direction": "backward",
-            },
-            timeout=(2, 5),
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        logger.warning("Loki log query failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Application logs are unavailable") from exc
-
-    if (
-        not isinstance(payload, dict)
-        or payload.get("status") != "success"
-        or not isinstance(payload.get("data"), dict)
-        or not isinstance(payload["data"].get("result"), list)
-    ):
-        raise HTTPException(status_code=502, detail="Loki returned an invalid log response")
-
-    streams = payload["data"]["result"]
-    if any(not isinstance(stream, dict) or not isinstance(stream.get("values"), list) for stream in streams):
-        raise HTTPException(status_code=502, detail="Loki returned an invalid log stream")
-
-    logs = []
-    for stream in streams:
-        for entry in stream["values"]:
-            if (
-                isinstance(entry, list)
-                and len(entry) == 2
-                and isinstance(entry[0], str)
-            ):
-                logs.append({"timestamp": entry[0], "line": _redact_log_line(entry[1])})
+    logs = _query_loki(query, start_ns, end_ns, limit, "backward")
     logs.sort(key=lambda entry: entry["timestamp"], reverse=True)
     logs = logs[:limit]
     logger.info(
@@ -295,3 +319,107 @@ def get_application_logs(
         "limit": limit,
         "logs": logs,
     }
+
+
+@router.get("/applications/{app_id}/logs/live")
+def stream_application_logs(
+    app_id: str,
+    duration_seconds: int = Query(default=300, ge=1, le=900),
+    lookback_minutes: int = Query(default=5, ge=1, le=60),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    actor: str = Depends(_actor_id),
+):
+    application = next(
+        (app for app in _authorized_applications(actor) if app["id"] == app_id),
+        None,
+    )
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if not os.getenv("PRAVAH_LOKI_URL", "").strip():
+        raise HTTPException(status_code=503, detail="Application log source is not configured")
+    if not _LIVE_LOG_STREAMS.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="Live log stream capacity is full")
+
+    now_ns = time.time_ns()
+    cursor_ns = now_ns - lookback_minutes * 60 * 1_000_000_000
+    if last_event_id:
+        match = _EVENT_ID.fullmatch(last_event_id)
+        if not match:
+            _LIVE_LOG_STREAMS.release()
+            raise HTTPException(status_code=400, detail="Invalid live log resume cursor")
+        cursor_ns = max(cursor_ns, min(int(match.group(1)), now_ns))
+
+    query = '{pravah_application="' + application["id"] + '"}'
+    actor_digest = hashlib.sha256(actor.encode()).hexdigest()[:16]
+    logger.info(
+        "application_monitoring_access actor=%s action=start_live_logs app_id=%s",
+        actor_digest,
+        application["id"],
+    )
+
+    def generate_events():
+        seen_ids: set[str] = set()
+        seen_order: deque[str] = deque()
+        stream_cursor_ns = cursor_ns
+        emitted_events = 0
+        deadline = time.monotonic() + duration_seconds
+        last_heartbeat = time.monotonic()
+        try:
+            yield "retry: 1000\n\n"
+            while time.monotonic() < deadline:
+                end_ns = time.time_ns()
+                try:
+                    entries = _query_loki(query, stream_cursor_ns, end_ns, 100, "forward")
+                except HTTPException as exc:
+                    yield f"event: error\ndata: {json.dumps({'message': exc.detail})}\n\n"
+                    break
+
+                entries.sort(key=lambda entry: entry["timestamp"])
+                for entry in entries:
+                    if not entry["timestamp"].isdigit():
+                        continue
+                    timestamp_ns = int(entry["timestamp"])
+                    if timestamp_ns < stream_cursor_ns:
+                        continue
+                    event_key = "\0".join((
+                        entry["line"],
+                        entry.get("stream", ""),
+                        entry.get("container", ""),
+                    ))
+                    event_id = f"{entry['timestamp']}:{hashlib.sha256(event_key.encode()).hexdigest()[:12]}"
+                    if event_id in seen_ids:
+                        continue
+                    seen_ids.add(event_id)
+                    seen_order.append(event_id)
+                    if len(seen_order) > 2048:
+                        seen_ids.discard(seen_order.popleft())
+                    stream_cursor_ns = max(stream_cursor_ns, timestamp_ns)
+                    yield (
+                        f"id: {event_id}\nevent: log\n"
+                        f"data: {json.dumps(entry, ensure_ascii=True)}\n\n"
+                    )
+                    emitted_events += 1
+                    if emitted_events >= _MAX_LIVE_LOG_EVENTS:
+                        yield "event: limit\ndata: {\"message\":\"Stream line limit reached\"}\n\n"
+                        return
+
+                if time.monotonic() - last_heartbeat >= 15:
+                    yield ": keep-alive\n\n"
+                    last_heartbeat = time.monotonic()
+                time.sleep(1)
+        finally:
+            _LIVE_LOG_STREAMS.release()
+            logger.info(
+                "application_monitoring_access actor=%s action=stop_live_logs app_id=%s",
+                actor_digest,
+                application["id"],
+            )
+
+    return StreamingResponse(
+        generate_events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
