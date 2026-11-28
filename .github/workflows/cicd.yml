@@ -3,7 +3,7 @@ name: Pravah Production Infrastructure CI/CD Pipeline
 on:
   push:
     branches:
-      - main
+      - "**"
   workflow_dispatch:
   pull_request:
     branches:
@@ -19,6 +19,37 @@ jobs:
 
       - name: Set GitHub SHA
         run: echo "short_sha=${GITHUB_SHA::7}" >> $GITHUB_ENV
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install monitoring test dependencies
+        run: python -m pip install fastapi httpx PyJWT pytest requests psutil uvicorn
+
+      - name: Test application monitoring API
+        working-directory: pravah-bhiv/backend
+        run: python -m pytest -q tests/test_application_monitoring.py
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pravah-bhiv/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: pravah-bhiv/frontend
+        run: npm ci
+
+      - name: Lint new monitoring page
+        working-directory: pravah-bhiv/frontend
+        run: npx eslint src/app/applications/page.tsx
+
+      - name: Build frontend
+        working-directory: pravah-bhiv/frontend
+        run: npm run build
 
       - name: Generate Compose file for validation
         run: |
@@ -45,7 +76,7 @@ jobs:
     name: Build production images
     runs-on: ubuntu-latest
     needs: validate
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     outputs:
       sha_short: ${{ steps.vars.outputs.sha_short }}
     steps:
@@ -89,7 +120,8 @@ jobs:
     name: Deploy to remote production VM via SSH
     needs: build
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment: production
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -274,7 +306,7 @@ jobs:
   rollback:
     name: Rollback on deployment failure
     needs: [build, deploy]
-    if: always() && needs.deploy.result == 'failure'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && always() && needs.deploy.result == 'failure'
     runs-on: ubuntu-latest
     steps:
       - name: Install sshpass

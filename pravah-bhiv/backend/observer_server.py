@@ -27,6 +27,7 @@ from health_engine import (
     FailureCategory,
     sanitize_html_detail,
 )
+from monitoring.application_monitoring import router as application_monitoring_router
 
 PRAVAH_MDU_API_URL = os.getenv("PRAVAH_MDU_API", "https://parakosha.blackholeinfiverse.com")
 PRAVAH_MDU_SLA_MS = float(os.getenv("PRAVAH_MDU_SLA_MS", "1200"))
@@ -448,6 +449,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(application_monitoring_router)
 
 @app.on_event("startup")
 def start_background_poller():
