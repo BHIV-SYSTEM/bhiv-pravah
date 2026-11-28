@@ -19,6 +19,7 @@ import {
   Settings, 
   FileText, 
   BarChart3,
+  Server,
   Menu,
   X,
   Bell,
@@ -87,6 +88,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     { name: 'API Explorer', href: '/api-explorer', icon: Code },
     { name: 'Live Logs', href: '/logs', icon: FileText },
     { name: 'Analytics', href: '/analytics', icon: BarChart3 },
+    { name: 'Applications', href: '/applications', icon: Server },
     { name: 'Configuration', href: '/configuration', icon: Settings },
   ];
 

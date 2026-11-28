@@ -41,6 +41,23 @@ export const observerApi = axios.create({
   },
 });
 
+export interface MonitoredApplication {
+  id: string;
+  name: string;
+  deployment: string;
+  status: 'healthy' | 'unhealthy' | 'unknown' | string;
+  monitored_targets: number | null;
+  cpu_cores: number | null;
+  memory_bytes: number | null;
+  requests_per_second: number | null;
+  user_analytics: 'not_integrated' | string;
+}
+
+export interface ApplicationLog {
+  timestamp: string;
+  line: string;
+}
+
 // API Functions
 export const api = {
   // === DECISION BRAIN ENDPOINTS (Port 8000) ===
@@ -205,6 +222,37 @@ export const api = {
 
   getIncidents: async (): Promise<{ incidents: IncidentItem[]; total: number }> => {
     const res = await observerApi.get<{ incidents: IncidentItem[]; total: number }>('/api/incidents');
+    return res.data;
+  },
+
+  getMonitoredApplications: async (token: string): Promise<{
+    status: string;
+    sources: { prometheus: string; analytics: string };
+    applications: MonitoredApplication[];
+  }> => {
+    const res = await observerApi.get('/api/monitoring/applications', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return res.data;
+  },
+
+  getApplicationLogs: async (
+    applicationId: string,
+    token: string,
+    limit = 100,
+    lookbackMinutes = 60,
+  ): Promise<{
+    application_id: string;
+    application_name: string;
+    status: string;
+    lookback_minutes: number;
+    limit: number;
+    logs: ApplicationLog[];
+  }> => {
+    const res = await observerApi.get(`/api/monitoring/applications/${encodeURIComponent(applicationId)}/logs`, {
+      params: { limit, lookback_minutes: lookbackMinutes },
+      headers: { Authorization: `Bearer ${token}` },
+    });
     return res.data;
   },
 };
